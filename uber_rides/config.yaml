@@ -1,5 +1,5 @@
 name: Uber Rides Tracker
-version: "1.0.0"
+version: "1.0.1"
 slug: uber_rides
 description: Track Uber rides and spending from Gmail receipts, published as Home Assistant sensors
 url: https://github.com/Mack437/ha-uber-rides

@@ -36,6 +36,12 @@ OPTIONS_PATH = DATA_DIR / "options.json"
 STATE_PATH = DATA_DIR / "state.json"
 RIDES_PATH = DATA_DIR / "rides.json"
 
+# Bump when parsing changes: state records failed UIDs with the version that
+# failed them, and a version change reprocesses failures (and, for legacy
+# state files that mixed failures into processed_uids, rescans everything;
+# dedupe/merge makes reprocessing safe).
+PARSER_VERSION = 2
+
 HA_API_URL = os.environ.get("UBER_HA_API_URL", "http://supervisor/core/api")
 HA_TOKEN = os.environ.get("UBER_HA_TOKEN") or os.environ.get("SUPERVISOR_TOKEN", "")
 
@@ -58,28 +64,49 @@ def log(msg):
 # --------------------------------------------------------------------------
 
 class _TableTextParser(HTMLParser):
-    """HTML -> text, turning table cells into ' | ' rows so the receipt
-    parser sees the same shape as the Gmail markdown rendering."""
+    """HTML -> pipe-table text.
+
+    Table rows become '| cell | cell |' lines and block elements become
+    line breaks, so the receipt parser sees the same shape as the Gmail
+    markdown rendering it was written against. Real Uber HTML nests many
+    layout tables; empty cells/rows are dropped during normalization.
+    """
+
+    _SKIP_TAGS = ("script", "style", "head", "title", "noscript")
+    _BLOCK_TAGS = ("p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+                   "table", "thead", "tbody", "tfoot", "blockquote", "hr")
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self._skip = 0
+        self._in_row = False
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style"):
+        if tag in self._SKIP_TAGS:
             self._skip += 1
+        elif self._skip:
+            return
+        elif tag == "tr":
+            self.parts.append("\n")
+            self._in_row = True
         elif tag in ("td", "th"):
             self.parts.append(" | ")
-        elif tag in ("tr", "p", "div", "br", "li", "h1", "h2", "h3", "h4"):
+        elif tag == "br":
+            self.parts.append(" ")
+        elif tag in self._BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style") and self._skip:
-            self._skip -= 1
-        elif tag in ("td", "th"):
-            self.parts.append(" | ")
-        elif tag in ("tr", "p", "div", "li"):
+        if tag in self._SKIP_TAGS:
+            if self._skip:
+                self._skip -= 1
+        elif self._skip:
+            return
+        elif tag == "tr":
+            self.parts.append(" |\n")
+            self._in_row = False
+        elif tag in self._BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data):
@@ -87,16 +114,38 @@ class _TableTextParser(HTMLParser):
             self.parts.append(data)
 
 
+def _normalize_table_text(text):
+    """Collapse whitespace and tidy pipe rows produced by _TableTextParser."""
+    lines = []
+    for line in text.splitlines():
+        line = re.sub(r"[ \t\xa0]+", " ", line).strip()
+        if not line:
+            continue
+        # Collapse runs of empty cells: "| |" -> "|", repeatedly.
+        while "| |" in line:
+            line = line.replace("| |", "|")
+        if line.strip("| ").strip() == "":
+            continue  # line held only pipes/empty cells
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def html_to_text(markup):
     parser = _TableTextParser()
     try:
         parser.feed(markup)
+        parser.close()
     except Exception:
         return html.unescape(re.sub(r"<[^>]+>", " ", markup))
-    text = "".join(parser.parts)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text
+    return _normalize_table_text("".join(parser.parts))
+
+
+_HTML_HINT_RE = re.compile(r"<\s*(?:!doctype|html|body|table|thead|tbody|tr|td|th|div|p)\b", re.I)
+
+
+def _looks_like_html(text):
+    """Uber sends HTML inside a text/plain part; detect markup anywhere."""
+    return bool(text) and bool(_HTML_HINT_RE.search(text[:20000]))
 
 
 def _decode_part(part):
@@ -121,7 +170,13 @@ def _decode_header_value(value):
 
 
 def extract_candidates(raw_bytes):
-    """Return (subject, [candidate body texts]) from a raw RFC822 message."""
+    """Return (subject, [candidate body texts]) from a raw RFC822 message.
+
+    Uber receipts arrive as a single text/plain part whose payload is HTML,
+    so any part that looks like markup is converted with html_to_text()
+    regardless of its declared content type. Converted text is tried first;
+    the raw text remains as a fallback candidate.
+    """
     msg = email.message_from_bytes(raw_bytes)
     subject = _decode_header_value(msg.get("Subject", ""))
     plain, html_parts = [], []
@@ -140,11 +195,21 @@ def extract_candidates(raw_bytes):
         else:
             plain.append(_decode_part(msg))
     candidates = []
-    if plain:
-        candidates.append("\n".join(plain))
+    for text in plain:
+        if _looks_like_html(text):
+            candidates.append(html_to_text(text))
+            candidates.append(text)
+        else:
+            candidates.append(text)
     for markup in html_parts:
         candidates.append(html_to_text(markup))
-    return subject, [c for c in candidates if c and c.strip()]
+        candidates.append(markup)
+    seen, unique = set(), []
+    for c in candidates:
+        if c and c.strip() and c not in seen:
+            seen.add(c)
+            unique.append(c)
+    return subject, unique
 
 
 # --------------------------------------------------------------------------
@@ -265,17 +330,28 @@ def parse_ride(subject, body_text):
 
     # --- trip date ---
     date_iso = None
+    date_end = 0
     m = re.search(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2}),\s+(\d{4})", text)
     if m:
         date_iso = f"{m.group(3)}-{MONTHS[m.group(1).lower()]:02d}-{int(m.group(2)):02d}"
+        date_end = m.end()
     if not date_iso:
         raise ValueError("no trip date found")
 
     # --- request time ---
+    # Newer headers pair date+time ("Dec 2, 2026 , 8:01 AM" in markdown;
+    # adjacent blocks in HTML). Older receipts (Sep-Oct 2025) have no header
+    # request time at all — the pickup time is used instead (below) — and a
+    # payment timestamp ("9/15/25 7:54 AM") sits a few hundred chars after
+    # the date, so the after-date window must stay tight.
     request_time = None
-    m = re.search(r",\s*(\d{1,2}:\d{2}\s*[AP]M)\b", text[:1200])
+    m = re.search(r",\s*(\d{1,2}:\d{2}\s*[AP]M)\b", text[:800])
     if m:
         request_time = norm_time(m.group(1))
+    if not request_time:
+        m = re.search(r"(\d{1,2}:\d{2}\s*[AP]M)\b", text[date_end:date_end + 80])
+        if m:
+            request_time = norm_time(m.group(1))
     if not request_time:
         m = re.search(r"(?:^|\n)\s*(\d{1,2}:\d{2}\s*[AP]M)\s*(?:\n|$)", text[:1200])
         if m:
@@ -287,7 +363,7 @@ def parse_ride(subject, body_text):
     if m:
         total = money(m.group(1))
     if total is None:
-        m = re.search(r"\bTotal\b\s*[:|]?\s*(-?\$[\d,]+\.\d{2})", text)
+        m = re.search(r"\bTotal\b[\s|]*(-?\$[\d,]+\.\d{2})", text)
         if m:
             total = money(m.group(1))
     if total is None:
@@ -330,14 +406,13 @@ def parse_ride(subject, body_text):
         request_time = pickup_time  # older receipt format has no request time
 
     # --- driver ---
+    # Markdown: "You rode with Ibrahim4.98"; HTML table: the name and the
+    # rating are adjacent cells ("| You rode with Ibrahim | 4.98 |"), so
+    # allow pipes/whitespace/newlines between name and rating.
     driver_name = driver_rating = None
-    m = re.search(r"You rode with\s*([A-Za-z][A-Za-z .'-]*?)\s*(\d\.\d{2})\b", text)
-    if not m:
-        m = re.search(r"You rode with\s*([A-Za-z][A-Za-z .'-]*?)\s*\n\s*\|\s*(\d\.\d{2})", text)
-    if not m:
-        m = re.search(r"You rode with\s+([A-Za-z][A-Za-z .'-]*?)\s*\n\s*(\d\.\d{2})\b", text)
+    m = re.search(r"You rode with\s*([A-Za-z][A-Za-z .'-]*?)[\s|]*(\d\.\d{2})\b", text)
     if m:
-        driver_name = m.group(1).strip()
+        driver_name = m.group(1).strip(" |")
         if driver_name.isupper():
             driver_name = driver_name.title()
         driver_rating = float(m.group(2))
@@ -478,12 +553,34 @@ def _uidvalidity(conn):
     return None
 
 
+def apply_parser_version_gate(state):
+    """Return (processed, failed) UID sets for this scan.
+
+    On a parser-version change, everything is rescanned so receipts the old
+    parser failed get retried (legacy state files mixed failures into
+    processed_uids, so they cannot be singled out; dedupe/merge makes the
+    rescan safe).
+    """
+    processed = set(state.get("processed_uids", []))
+    failed = dict(state.get("failed_uids") or {})
+    if state.get("parser_version") != PARSER_VERSION:
+        log(f"Parser version changed ({state.get('parser_version')} -> {PARSER_VERSION}); "
+            f"rescanning all messages so previously failed receipts are retried")
+        processed, failed = set(), {}
+        state["parser_version"] = PARSER_VERSION
+    return processed, failed
+
+
 def imap_scan(opts, state, rides_by_key):
-    """Fetch new Uber receipt emails. Returns (changed, new_rides, failures)."""
+    """Fetch new Uber receipt emails. Returns (changed, new_rides, failures).
+
+    Failed UIDs are recorded in state["failed_uids"] with the parser version
+    that failed them and are retried when PARSER_VERSION changes.
+    """
     host = opts.get("imap_host") or "imap.gmail.com"
     port = int(opts.get("imap_port") or 993)
     folder = opts.get("imap_folder") or "INBOX"
-    processed = set(state.get("processed_uids", []))
+    processed, failed = apply_parser_version_gate(state)
     changed = False
     new_rides = 0
     failures = 0
@@ -499,13 +596,16 @@ def imap_scan(opts, state, rides_by_key):
         if validity and state.get("uidvalidity") not in (None, validity):
             log(f"UIDVALIDITY changed ({state.get('uidvalidity')} -> {validity}); rescanning all messages")
             processed = set()
+            failed = {}
         state["uidvalidity"] = validity
 
         typ, data = conn.uid("SEARCH", None, '(FROM "noreply@uber.com" SUBJECT "trip with Uber")')
         if typ != "OK" or not data or not data[0]:
             typ, data = conn.uid("SEARCH", None, '(FROM "noreply@uber.com")')
         uids = data[0].split() if typ == "OK" and data and data[0] else []
-        todo = [u for u in uids if u.decode() not in processed]
+        todo = [u for u in uids
+                if u.decode() not in processed
+                and failed.get(u.decode()) != PARSER_VERSION]
         log(f"IMAP: {len(uids)} Uber trip emails in {folder}; {len(todo)} new to process")
 
         for uid in todo:
@@ -525,7 +625,7 @@ def imap_scan(opts, state, rides_by_key):
             except Exception as e:
                 failures += 1
                 log(f"WARNING: UID {uid_s} failed to parse: {e}")
-                processed.add(uid_s)  # do not retry the same broken message forever
+                failed[uid_s] = PARSER_VERSION  # retried after the next parser fix
                 continue
             k = ride_key(rec)
             if k in rides_by_key:
@@ -534,6 +634,7 @@ def imap_scan(opts, state, rides_by_key):
                 rides_by_key[k] = rec
                 new_rides += 1
             processed.add(uid_s)
+            failed.pop(uid_s, None)
             changed = True
     finally:
         try:
@@ -542,6 +643,8 @@ def imap_scan(opts, state, rides_by_key):
             pass
 
     state["processed_uids"] = sorted(processed, key=lambda x: int(x) if x.isdigit() else x)
+    state["failed_uids"] = failed
+    state["parser_version"] = PARSER_VERSION
     state["last_scan"] = datetime.now().isoformat(timespec="seconds")
     return changed, new_rides, failures
 
@@ -680,9 +783,11 @@ def main():
     if not HA_TOKEN:
         log("WARNING: SUPERVISOR_TOKEN not present; sensor publishing will fail until run as an add-on")
 
-    state = load_json(STATE_PATH, {"processed_uids": [], "uidvalidity": None, "last_scan": None})
+    state = load_json(STATE_PATH, {"processed_uids": [], "failed_uids": {},
+                                   "parser_version": None, "uidvalidity": None, "last_scan": None})
     rides_by_key = load_rides()
-    log(f"Uber Rides Tracker started: {len(rides_by_key)} rides loaded, scan every {interval // 60} min")
+    log(f"Uber Rides Tracker started (parser v{PARSER_VERSION}): "
+        f"{len(rides_by_key)} rides loaded, scan every {interval // 60} min")
 
     last_publish = 0.0
     while True:

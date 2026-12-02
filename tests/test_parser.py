@@ -6,12 +6,17 @@
    ~/workspace/uber-rides/rides.json (date+total exact match).
 2. Specifically verifies the 2026-12-02 8:01 AM ride ($15.92) and the
    earliest (2025-09) ride.
-3. Simulates one sensor publish cycle against a stub HTTP server and checks
+3. Runs the parser over raw RFC822 messages (real IMAP HTML bodies) from
+   $UBER_RAW_DIR or /tmp/uber_raw when present, comparing each parsed ride
+   against rides.json. Skipped when no raw fixtures are available.
+4. Checks the parser-version retry gate (failed UIDs retry on version bump).
+5. Simulates one sensor publish cycle against a stub HTTP server and checks
    the five payloads.
 
 Run: python3 tests/test_parser.py   (from ha-uber-rides/)
 """
 import json
+import os
 import re
 import sys
 import threading
@@ -121,6 +126,53 @@ def main():
     except Exception as e:
         print(f"HTML-converted parse smoke test: FAIL {e}")
         failures.append("html smoke")
+
+    # --- raw RFC822 (real IMAP HTML) corpus ---
+    raw_dir = Path(os.environ.get("UBER_RAW_DIR", "/tmp/uber_raw"))
+    eml_files = sorted(raw_dir.glob("*.eml")) if raw_dir.is_dir() else []
+    if eml_files:
+        raw_rides = {}
+        raw_errors = []
+        for path in eml_files:
+            try:
+                rec = ur.parse_message_bytes(path.read_bytes())
+            except Exception as e:
+                raw_errors.append((path.stem, str(e)))
+                continue
+            k = ur.ride_key(rec)
+            raw_rides[k] = ur.merge_ride(raw_rides[k], rec) if k in raw_rides else rec
+        # Driver check on merged rides: charge summaries carry no driver,
+        # their receipt pair does.
+        driver_missing = 0
+        for r in raw_rides.values():
+            e = exp_by_key.get((r["date"], r["request_time"] or "", round(r["total"], 2)))
+            if e and e.get("driver_name") and not r.get("driver_name"):
+                driver_missing += 1
+        raw_keys = {(r["date"], r["request_time"] or "", round(r["total"], 2)) for r in raw_rides.values()}
+        raw_matched = len(raw_keys & exp_keys)
+        print(f"Raw HTML corpus: {len(eml_files)} messages, {len(raw_errors)} parse errors, "
+              f"{len(raw_rides)} rides, {raw_matched} matched rides.json, "
+              f"driver missing where expected: {driver_missing}")
+        for mid, why in raw_errors:
+            print(f"  RAW PARSE FAIL {mid}: {why}")
+        if raw_errors or driver_missing:
+            failures.append("raw html corpus")
+        if len(eml_files) >= len(processed_ids) and raw_keys != exp_keys:
+            failures.append("raw html full-corpus mismatch")
+    else:
+        print("Raw HTML corpus: skipped (no .eml fixtures found)")
+
+    # --- parser-version retry gate ---
+    legacy = {"processed_uids": ["1", "2", "3"], "uidvalidity": "9"}
+    p, f = ur.apply_parser_version_gate(legacy)
+    ok = p == set() and f == {} and legacy["parser_version"] == ur.PARSER_VERSION
+    current = {"processed_uids": ["1"], "failed_uids": {"2": ur.PARSER_VERSION},
+               "parser_version": ur.PARSER_VERSION}
+    p, f = ur.apply_parser_version_gate(current)
+    ok = ok and p == {"1"} and f == {"2": ur.PARSER_VERSION}
+    print(f"Parser-version retry gate: {'OK' if ok else 'FAIL'}")
+    if not ok:
+        failures.append("retry gate")
 
     # --- publish simulation against stub HA API ---
     received = {}
