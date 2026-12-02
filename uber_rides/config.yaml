@@ -1,0 +1,26 @@
+name: Uber Rides Tracker
+version: "1.0.0"
+slug: uber_rides
+description: Track Uber rides and spending from Gmail receipts, published as Home Assistant sensors
+url: https://github.com/Mack437/ha-uber-rides
+arch:
+  - amd64
+  - aarch64
+init: false
+homeassistant_api: true
+startup: application
+boot: auto
+options:
+  gmail_address: ""
+  gmail_app_password: ""
+  scan_interval_minutes: 30
+  imap_host: "imap.gmail.com"
+  imap_port: 993
+  imap_folder: "INBOX"
+schema:
+  gmail_address: str
+  gmail_app_password: password
+  scan_interval_minutes: int
+  imap_host: str
+  imap_port: port
+  imap_folder: str
